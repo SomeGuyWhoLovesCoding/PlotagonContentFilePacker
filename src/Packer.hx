@@ -3,6 +3,7 @@ package;
 import haxe.io.Bytes;
 import sys.FileSystem;
 import sys.io.File;
+import tooling.LZ4;
 
 /**
  * Packs the deep folder structure back to a binary .pcf.
@@ -307,13 +308,29 @@ class Packer {
             // Prefer original binary for lossless round-trip.
             // If mesh_data.bin is absent (user deleted it to apply OBJ edits),
             // re-encode from mesh.obj + mesh_info.json.
+            // mesh_data.bin is always raw (decompressed) data; compress it when
+            // the mesh metadata has "compressed": true.
             var raw = tryRead(d, "mesh_data.bin");
-            if (raw != null) return raw;
-            return encodeMeshFromObj(d, rt == RT.SKINNEDMESH);
+            if (raw == null) raw = encodeMeshFromObj(d, rt == RT.SKINNEDMESH);
+            if (raw != null && raw.length > 0) {
+                var metaName = rt == RT.MESH ? "mesh_meta.json" : "skinnedmesh_meta.json";
+                var metaBytes = readMetaRaw(d, metaName);
+                var mj = parseMetaBytes(metaBytes);
+                if (mj != null && bF(mj, "compressed")) return LZ4.compress(raw);
+            }
+            return raw;
         }
 
-        if (rt == RT.TEXTURE)
-            return tryRead(d, "texture_data.bin");
+        if (rt == RT.TEXTURE) {
+            // texture_data.bin is raw PVRTC/RGB data; compress it when the
+            // metadata declares the LZ4_PVRTC_4BPP codec (textureFormat 5).
+            var raw = tryRead(d, "texture_data.bin");
+            if (raw == null) return null;
+            var metaBytes = readMetaRaw(d, "texture_meta.json");
+            var mj = parseMetaBytes(metaBytes);
+            if (mj != null && iF(mj, "textureFormat") == 5) return LZ4.compress(raw);
+            return raw;
+        }
 
         if (rt == RT.AUDIO)
             return tryRead(d, "audio_data.bin");
@@ -1155,6 +1172,12 @@ class Packer {
         var rawPath = FS.join(d, "meta_raw.bin");
         if (FS.exists(rawPath)) return FS.readBytes(rawPath);
         return compactJsonBytes(d, jsonName);
+    }
+
+    /** Parse JSON metadata bytes; returns null if absent or invalid. */
+    static function parseMetaBytes(b : Null<Bytes>) : Dynamic {
+        if (b == null) return null;
+        try { return haxe.Json.parse(b.toString()); } catch (e : Dynamic) { return null; }
     }
 
     /** Read a file as raw Bytes, return null if not present */

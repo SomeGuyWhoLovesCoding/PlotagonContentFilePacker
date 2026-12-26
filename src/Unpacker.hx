@@ -2,6 +2,7 @@ package;
 
 import haxe.io.Bytes;
 import sys.io.File;
+import tooling.LZ4;
 
 /**
  * Deep unpacker — each resource type gets its own structured subfolder layout
@@ -278,10 +279,13 @@ class Unpacker {
         } else if (rt == RT.MESH) {
             if (a.meta != null) writeJsonMeta(assetDir, "mesh_meta.json", a.meta);
             if (a.data != null && a.data.length > 0) {
-                FS.writeBytes(FS.join(assetDir, "mesh_data.bin"), a.data);
                 var metaObj = a.meta != null ? parseJsonMeta(a.meta) : null;
                 var matID   = metaObj != null ? Reflect.field(metaObj, "materialID") : null;
-                extractMesh(assetDir, a.data, false, matID);
+                var meshCompressed = metaObj != null && isTrueField(Reflect.field(metaObj, "compressed"));
+                var meshData = a.data;
+                if (meshCompressed) meshData = LZ4.decompress(meshData);
+                FS.writeBytes(FS.join(assetDir, "mesh_data.bin"), meshData);
+                extractMesh(assetDir, meshData, false, matID, null, meshCompressed);
             }
 
         // ── SKINNEDMESH ────────────────────────────────────────────────────
@@ -308,30 +312,39 @@ class Unpacker {
                 FS.writeJson(FS.join(assetDir, "skinnedmesh_summary.json"), summary);
             }
             if (a.data != null && a.data.length > 0) {
-                FS.writeBytes(FS.join(assetDir, "mesh_data.bin"), a.data);
                 var metaObj2 = a.meta != null ? parseJsonMeta(a.meta) : null;
                 var matID2   = metaObj2 != null ? Reflect.field(metaObj2, "materialID") : null;
                 var bonesArr : Array<Dynamic> = metaObj2 != null ? Reflect.field(metaObj2, "bones") : null;
-                extractMesh(assetDir, a.data, true, matID2, bonesArr);
+                var skinCompressed = metaObj2 != null && isTrueField(Reflect.field(metaObj2, "compressed"));
+                var skinData = a.data;
+                if (skinCompressed) skinData = LZ4.decompress(skinData);
+                FS.writeBytes(FS.join(assetDir, "mesh_data.bin"), skinData);
+                extractMesh(assetDir, skinData, true, matID2, bonesArr, skinCompressed);
             }
 
         // ── TEXTURE ────────────────────────────────────────────────────────
-        // meta = JSON { "width", "height", "textureFormat"(1=PVRTC,2=RGB32,3=RGB24,4=ASTC6x6), "fieldName" }
+        // meta = JSON { "width", "height", "textureFormat"(1=PVRTC,2=RGB32,3=RGB24,4=ASTC6x6,5=LZ4_PVRTC_4BPP), "fieldName" }
         // data = raw pixel/compressed bytes
         } else if (rt == RT.TEXTURE) {
+            var texFmt : Int = 0;
             if (a.meta != null) {
                 // Inject textureFormatName into the decoded JSON for readability.
                 // meta_raw.bin still preserves the original bytes for lossless round-trip.
                 var metaObj = parseJsonMeta(a.meta);
-                var fmt : Int = 0;
                 var fmtRaw = Reflect.field(metaObj, "textureFormat");
-                if (fmtRaw != null) fmt = Std.int(fmtRaw);
-                Reflect.setField(metaObj, "textureFormatName", textureFormatName(fmt));
+                if (fmtRaw != null) texFmt = Std.int(fmtRaw);
+                Reflect.setField(metaObj, "textureFormatName", textureFormatName(texFmt));
                 FS.writeJson(FS.join(assetDir, "texture_meta.json"), metaObj);
                 // Raw bytes for packer — must not include textureFormatName
                 FS.writeBytes(FS.join(assetDir, "meta_raw.bin"), a.meta);
             }
-            if (a.data != null && a.data.length > 0) FS.writeBytes(FS.join(assetDir, "texture_data.bin"), a.data);
+            if (a.data != null && a.data.length > 0) {
+                // LZ4_PVRTC_4BPP (5) stores raw PVRTC4BPP bytes LZ4-compressed.
+                // Unpack to raw bytes; Packer.hx re-compresses when format is 5.
+                var texData = a.data;
+                if (texFmt == 5) texData = LZ4.decompress(texData);
+                FS.writeBytes(FS.join(assetDir, "texture_data.bin"), texData);
+            }
 
         // ── AUDIO ──────────────────────────────────────────────────────────
         // meta = JSON { "fieldName", "name", "arrayItem", "samples", "sampleRate", "streamed" }
@@ -647,7 +660,8 @@ class Unpacker {
      *   [mesh_skinning.json]  — bind poses + per-vertex bone weights (skinned only)
      */
     static function extractMesh(assetDir : String, data : Bytes, readSkinning : Bool,
-                                 matID : Dynamic, ?boneNames : Array<Dynamic>) : Void {
+                                 matID : Dynamic, boneNames : Array<Dynamic> = null,
+                                 compressed : Bool = false) : Void {
         var r = new BinReader(data);
 
         // ── Header ────────────────────────────────────────────────────────
@@ -759,6 +773,7 @@ class Unpacker {
         Reflect.setField(info, "hasTangents",     hasTangents);
         Reflect.setField(info, "hasUV",           hasUV);
         Reflect.setField(info, "hasColors",       hasColors);
+        Reflect.setField(info, "compressed",      compressed);
         Reflect.setField(info, "blendShapeCount", bsc);
         if (bsc > 0) Reflect.setField(info, "blendShapeNames", blendShapeNames);
         if (readSkinning) Reflect.setField(info, "bindposeCount", bpc);
@@ -1210,12 +1225,19 @@ class Unpacker {
         return o;
     }
 
+    static function isTrueField(v : Dynamic) : Bool {
+        if (v == null) return false;
+        if (Std.isOfType(v, Bool)) return cast(v, Bool);
+        return v != 0;
+    }
+
     static function textureFormatName(fmt : Int) : String {
         return switch (fmt) {
             case 1: "PVRTC4BPP";
             case 2: "RGB32";
             case 3: "RGB24";
             case 4: "ASTC6x6";
+            case 5: "LZ4_PVRTC_4BPP";
             default: "UNKNOWN_" + fmt;
         };
     }
